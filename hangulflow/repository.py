@@ -409,17 +409,18 @@ class VocabRepository:
 
     def candidates(self) -> list[Candidate]:
         rows = self.conn.execute(
-            "SELECT v.id, COALESCE(p.times_seen, 0) AS times_seen, COALESCE(p.status, 'new') AS status, p.due_at"
+            "SELECT v.id, COALESCE(p.times_seen, 0) AS times_seen, COALESCE(p.status, 'new') AS status, p.due_at, p.last_seen_at"
             " FROM vocabulary v LEFT JOIN progress p ON p.vocab_id = v.id"
             + self._level_filter()
         ).fetchall()
         if not rows and self.study_levels:  # no words at the chosen levels: use every word
             rows = self.conn.execute(
-                "SELECT v.id, COALESCE(p.times_seen, 0) AS times_seen, COALESCE(p.status, 'new') AS status, p.due_at"
+                "SELECT v.id, COALESCE(p.times_seen, 0) AS times_seen, COALESCE(p.status, 'new') AS status, p.due_at, p.last_seen_at"
                 " FROM vocabulary v LEFT JOIN progress p ON p.vocab_id = v.id"
             ).fetchall()
         return [
-            Candidate(vocab_id=r["id"], times_seen=r["times_seen"], status=r["status"], due_at=from_iso(r["due_at"]))
+            Candidate(vocab_id=r["id"], times_seen=r["times_seen"], status=r["status"], due_at=from_iso(r["due_at"]),
+                      last_seen_at=from_iso(r["last_seen_at"]))
             for r in rows
         ]
 

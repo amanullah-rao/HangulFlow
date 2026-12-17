@@ -1,12 +1,18 @@
 """Choosing which word to show next, plus Previous/Next history.
 
 Priority (see choose_next):
-1. Words that are due for review (most overdue first) - this is how
-   difficult and unknown words come back quickly.
-2. New words, favouring ones seen least often.
-3. If nothing is due and nothing is new: early practice with the word whose
+1. Words that are due for review and have not been shown since they became
+   due (most overdue first) - this is how difficult and unknown words come
+   back quickly.
+2. Due words that were already shown since then but not rated, the one shown
+   longest ago first, once the last 50 words no longer include them.
+3. New words, shuffle-bag style: every new word is shown once (in random
+   order) before any new word is shown a second time.
+4. If nothing is due and nothing is new: early practice with the word whose
    review is closest, preferring words not yet learned.
-Recently shown words are skipped so the same few words don't repeat.
+
+A long "recent" window (up to 300 words) keeps new words and early practice
+from coming back too soon; due reviews return on time instead.
 
 Kept free of Qt and SQL so it can be unit-tested directly.
 """
@@ -21,6 +27,9 @@ from typing import Callable, Protocol
 from .srs import LEARNED, NEW
 
 MAX_HISTORY = 100
+SHORT_WINDOW_MAX = 20
+MID_WINDOW_MAX = 50
+LONG_WINDOW_MAX = 300
 
 
 @dataclass(frozen=True)
@@ -29,11 +38,26 @@ class Candidate:
     times_seen: int
     status: str = NEW
     due_at: datetime | None = None
+    last_seen_at: datetime | None = None
 
 
 def recent_window(total_words: int) -> int:
-    """How many recently shown words to avoid: up to 20, never more than half the deck."""
-    return max(0, min(20, total_words // 2))
+    """Short window, for due reviews: up to 20, never more than half the deck."""
+    return max(0, min(SHORT_WINDOW_MAX, total_words // 2))
+
+
+def mid_recent_window(total_words: int) -> int:
+    """Mid window, for due words clicked past without rating: up to 50."""
+    return max(0, min(MID_WINDOW_MAX, total_words // 2))
+
+
+def long_recent_window(total_words: int) -> int:
+    """Long window, for new words and practice: up to 300, never more than half the deck."""
+    return max(0, min(LONG_WINDOW_MAX, total_words // 2))
+
+
+def _shown_since_due(c: Candidate) -> bool:
+    return c.last_seen_at is not None and c.due_at is not None and c.last_seen_at >= c.due_at
 
 
 def choose_next(
@@ -42,42 +66,61 @@ def choose_next(
     rng: random.Random | None = None,
     now: datetime | None = None,
 ) -> int | None:
+    """recent_ids: most recently shown first; may be as long as the long window."""
     if not candidates:
         return None
     rng = rng or random.Random()
     now = now or datetime.now(timezone.utc)
     last = recent_ids[0] if recent_ids else None
 
-    recent = set(recent_ids)
+    recent_short = set(recent_ids[: recent_window(len(candidates))])
+    recent_long = set(recent_ids)
+    far = datetime.max.replace(tzinfo=timezone.utc)
+    never = datetime.min.replace(tzinfo=timezone.utc)
 
-    # 1. Due reviews win. Prefer ones outside the recent window first, so a
-    #    backlog of overdue words rotates through instead of just bouncing
-    #    between the one or two most-overdue words forever when the learner
-    #    clicks Next without rating (nothing then changes due_at).
     due_all = [c for c in candidates if c.due_at is not None and c.due_at <= now]
-    fresh = [c for c in due_all if c.vocab_id not in recent]
+
+    # 1. Due reviews win, the moment they fall due (an Unknown word really is
+    #    back in 10 minutes). Words already shown since they fell due (clicked
+    #    past without rating) wait for tier 2, so a backlog rotates instead of
+    #    bouncing between the most-overdue words. When the last view time is
+    #    unknown, the short recent window does that job instead.
+    fresh = [
+        c for c in due_all
+        if c.vocab_id != last
+        and not _shown_since_due(c)
+        and not (c.last_seen_at is None and c.vocab_id in recent_short)
+    ]
     if fresh:
         return min(fresh, key=lambda c: c.due_at).vocab_id
 
-    pool = [c for c in candidates if c.vocab_id not in recent]
+    # 2. Due words shown but not rated: back once out of the mid window
+    #    (about 50 words, so hours rather than days), oldest shown first.
+    recent_mid = set(recent_ids[: mid_recent_window(len(candidates))])
+    stale = [c for c in due_all if c.vocab_id not in recent_mid and _shown_since_due(c)]
+    if stale:
+        return min(stale, key=lambda c: c.last_seen_at or never).vocab_id
+
+    pool = [c for c in candidates if c.vocab_id not in recent_long]
     if not pool:
-        # The window covers the whole deck. Overdue words go round-robin, the one
-        # shown longest ago first; picking the most overdue again would just swap
-        # the same two words forever.
+        # The window covers the whole deck (a small deck or level). Go
+        # round-robin: due words first, then anything, the one shown longest
+        # ago first - never the word that is on screen now.
         age = {vid: i for i, vid in enumerate(recent_ids)}  # newest first, so bigger = older
+        oldest = lambda c: age.get(c.vocab_id, len(age))  # noqa: E731
         others = [c for c in due_all if c.vocab_id != last]
         if others:
-            return max(others, key=lambda c: age.get(c.vocab_id, len(age))).vocab_id
-        pool = [c for c in candidates if c.vocab_id != last] or list(candidates)
+            return max(others, key=oldest).vocab_id
+        rest = [c for c in candidates if c.vocab_id != last] or list(candidates)
+        return max(rest, key=oldest).vocab_id
 
-    # 2. New words, weighted towards the least seen.
+    # 3. New words, shuffle-bag style: the least seen ones, in random order.
     new = [c for c in pool if c.status == NEW]
     if new:
-        weights = [1.0 / (1 + c.times_seen) for c in new]
-        return rng.choices(new, weights=weights, k=1)[0].vocab_id
+        fewest = min(c.times_seen for c in new)
+        return rng.choice([c for c in new if c.times_seen == fewest]).vocab_id
 
-    # 3. Early practice: closest review first, learned words last.
-    far = datetime.max.replace(tzinfo=timezone.utc)
+    # 4. Early practice: closest review first, learned words last.
     return min(pool, key=lambda c: (c.status == LEARNED, c.due_at or far)).vocab_id
 
 
@@ -124,7 +167,7 @@ class WordSession:
         candidates = self._source.candidates()
         chosen = choose_next(
             candidates,
-            self._source.recent_view_ids(recent_window(len(candidates))),
+            self._source.recent_view_ids(long_recent_window(len(candidates))),
             self._rng,
             self._clock(),
         )
