@@ -19,6 +19,7 @@ from ctypes import wintypes
 log = logging.getLogger(__name__)
 
 WM_WINDOWPOSCHANGING = 0x0046
+WM_ENTERSIZEMOVE, WM_EXITSIZEMOVE = 0x0231, 0x0232  # the user starts/ends a drag or resize
 HWND_TOPMOST, HWND_NOTOPMOST, HWND_BOTTOM = -1, -2, 1
 SWP_NOSIZE, SWP_NOMOVE, SWP_NOZORDER, SWP_NOACTIVATE = 0x0001, 0x0002, 0x0004, 0x0010
 GW_HWNDPREV = 3
@@ -45,6 +46,11 @@ class WINDOWPOS(ctypes.Structure):
 
 def supported() -> bool:
     return sys.platform == "win32"
+
+
+def message_id(message_ptr: int) -> int:
+    """The WM_* number of the raw MSG that QWidget.nativeEvent receives."""
+    return wintypes.MSG.from_address(message_ptr).message
 
 
 def _class_name(hwnd: int) -> str:

@@ -7,8 +7,8 @@ import random
 import time
 from datetime import datetime, timezone
 
-from PySide6.QtCore import QEasingCurve, QEvent, QPoint, QPropertyAnimation, QRectF, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QAction, QActionGroup, QDesktopServices, QGuiApplication, QKeySequence, QLinearGradient, QPainter, QPainterPath, QPen
+from PySide6.QtCore import QEasingCurve, QEvent, QPoint, QPropertyAnimation, QRect, QRectF, Qt, QTimer, QUrl, Signal
+from PySide6.QtGui import QAction, QActionGroup, QDesktopServices, QGuiApplication, QKeySequence, QLinearGradient, QPainter, QPainterPath, QPen, QRegion
 from PySide6.QtWidgets import (
     QApplication,
     QFrame,
@@ -52,12 +52,26 @@ RATING_OBJECT_NAMES = {srs.UNKNOWN: "rateUnknown", srs.DIFFICULT: "rateDifficult
 
 OPACITY_CHOICES = (1.0, 0.95, 0.9, 0.8, 0.7, 0.6)
 PRESENCE_CHECK_MS = 10_000
+SCREEN_SETTLE_MS = 1_000  # wait for monitors to stop changing before moving back
+SCREEN_WATCH_S = 20.0  # Windows may still shuffle windows this long after a monitor change
 AWAY_STATUS = {
     presence.LOCKED: "Paused · PC locked",
     presence.AWAY: "Paused · you're away",
     presence.FULLSCREEN: "Paused · fullscreen app",
 }
 CORNER_RADIUS = 14
+
+
+def fit_on_screen(rect: QRect, area: QRect, all_areas: list[QRect]) -> QPoint:
+    """Top-left for rect: unchanged if fully visible, else moved just inside area."""
+    hidden = QRegion(rect)
+    for visible in all_areas:
+        hidden -= QRegion(visible)
+    if hidden.isEmpty():
+        return rect.topLeft()
+    x = max(area.left(), min(rect.left(), area.right() + 1 - rect.width()))
+    y = max(area.top(), min(rect.top(), area.bottom() + 1 - rect.height()))
+    return QPoint(x, y)
 RESIZE_HANDLE_WIDTH = 6
 
 
@@ -145,7 +159,15 @@ class VocabWidget(QWidget):
         self._refresh_pause_button()
         self._refresh_goal()
         self._show_vocab(self._session.start(settings.current_vocab_id), animate=False)
+        self._home_layout = self._screen_layout()  # the monitors when home was chosen
+        self._user_moving = False  # inside a drag or resize by the learner
+        self._screen_watch_until = 0.0
+        self._settle_timer = QTimer(self)
+        self._settle_timer.setSingleShot(True)
+        self._settle_timer.setInterval(SCREEN_SETTLE_MS)
+        self._settle_timer.timeout.connect(self._return_home)
         self._restore_geometry()
+        self._watch_screens()
         self._update_countdown()
 
     # ------------------------------------------------------------------ UI
@@ -1019,28 +1041,87 @@ class VocabWidget(QWidget):
     def _restore_geometry(self) -> None:
         self.resize(self._settings.width, self.height())
         self._fit_height()
+        self.move(self._home_position())
+
+    # settings.x/y is "home": where the learner put the widget. Only a drag or
+    # resize by the learner changes it. When a monitor sleeps or is unplugged,
+    # Windows moves the widget by itself; that must not be saved, and the widget
+    # goes back home once the monitors are back.
+
+    def _home_position(self) -> QPoint:
         x, y = self._settings.x, self._settings.y
-        if x is not None and y is not None and QGuiApplication.screenAt(QPoint(x + 40, y + 20)) is not None:
-            self.move(x, y)
-        else:
-            area = QGuiApplication.primaryScreen().availableGeometry()
-            self.move(area.right() - self.width() - 24, area.top() + 96)
+        screen = None
+        if x is not None and y is not None:
+            screen = QGuiApplication.screenAt(QPoint(x + 40, y + 20))
+        if screen is not None:
+            # A smaller screen than usual (e.g. remote desktop) could cut the widget
+            # off; keep it inside. On the usual monitors home is used exactly as is.
+            if self._screen_layout() != self._home_layout:
+                return fit_on_screen(
+                    QRect(x, y, self.width(), self.height()),
+                    screen.availableGeometry(),
+                    [s.availableGeometry() for s in QGuiApplication.screens()],
+                )
+            return QPoint(x, y)
+        area = QGuiApplication.primaryScreen().availableGeometry()  # home's monitor is off: stay visible
+        return QPoint(area.right() - self.width() - 24, area.top() + 96)
+
+    @staticmethod
+    def _screen_layout() -> list[tuple[int, int, int, int]]:
+        return sorted(s.geometry().getRect() for s in QGuiApplication.screens())
+
+    def _watch_screens(self) -> None:
+        app = QGuiApplication.instance()
+        app.screenAdded.connect(self._on_screen_added)
+        app.screenRemoved.connect(self._on_screens_changed)
+        app.primaryScreenChanged.connect(self._on_screens_changed)
+        for screen in QGuiApplication.screens():
+            screen.geometryChanged.connect(self._on_screens_changed)
+
+    def _on_screen_added(self, screen) -> None:
+        screen.geometryChanged.connect(self._on_screens_changed)
+        self._on_screens_changed()
+
+    def _on_screens_changed(self, *_args) -> None:
+        self._screen_watch_until = time.monotonic() + SCREEN_WATCH_S
+        self._settle_timer.start()
+
+    def _return_home(self) -> None:
+        if self._user_moving or QGuiApplication.primaryScreen() is None:
+            return
+        home = self._home_position()
+        if self.pos() != home:
+            self.move(home)
+
+    def _begin_user_move(self) -> None:
+        self._user_moving = True
+
+    def _end_user_move(self) -> None:
+        self._user_moving = False
+        self._settings.x = self.x()
+        self._settings.y = self.y()
+        self._home_layout = self._screen_layout()
+        self._schedule_save()
 
     def _schedule_save(self) -> None:
         self._save_timer.start()
 
     def save_now(self) -> None:
         self._save_timer.stop()
-        self._settings.x = self.x()
-        self._settings.y = self.y()
-        self._settings.width = self.width()
+        self._settings.width = self.width()  # x/y change only in _end_user_move
         self._store.save(self._settings)
 
     # ---------------------------------------------------------------- events
 
     def nativeEvent(self, event_type, message):
-        if self._desktop_pin.active and event_type == b"windows_generic_MSG":
-            self._desktop_pin.filter_native_event(int(message))
+        if event_type == b"windows_generic_MSG":
+            if self._desktop_pin.active:
+                self._desktop_pin.filter_native_event(int(message))
+            kind = desktop_layer.message_id(int(message))
+            if kind == desktop_layer.WM_ENTERSIZEMOVE:
+                self._begin_user_move()
+            elif kind == desktop_layer.WM_EXITSIZEMOVE:
+                self._end_user_move()
         return super().nativeEvent(event_type, message)
 
     def showEvent(self, event) -> None:
@@ -1058,8 +1139,9 @@ class VocabWidget(QWidget):
 
     def moveEvent(self, event) -> None:
         super().moveEvent(event)
-        if self.isVisible():
-            self._schedule_save()
+        # Moved by Windows after a monitor change, not by the learner: go back.
+        if not self._user_moving and time.monotonic() < self._screen_watch_until:
+            self._settle_timer.start()
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
